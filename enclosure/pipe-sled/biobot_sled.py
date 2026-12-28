@@ -1,31 +1,31 @@
-# biobot_sled.py  -  Autodesk Fusion script
+# biobot_sled.py  -  Autodesk Fusion script, v9
 #
-# Builds the Wildfire Alarm pipe-enclosure sled for a 6-inch Schedule 40 PVC tube, plus
-# a reference model of the tube so the fit can be checked on screen.
+# Builds the printed sled that carries a Wildfire Alarm node inside a PVC
+# pipe, plus a reference model of the pipe so the fit can be checked on
+# screen. Two variants, chosen with VARIANT below:
+#
+#   'micro3'  3-inch pipe, battery only: PCB and battery in a line.
+#   'solar6'  6-inch pipe with the Victron solar charge controller.
 #
 # How to run:
 #   Utilities tab -> Add-Ins -> Scripts and Add-Ins -> "+" next to My Scripts
-#   -> Python, name it biobot_sled -> Create. Click Edit (opens VS Code or
-#   Spyder), replace the whole file with this one, save, then select the
-#   script and press Run. A new component "Wildfire Alarm Sled" appears in a new or
-#   active design.
+#   -> "Script or add-in from device" -> pick this folder (the .py must keep
+#   the folder's name). Select biobot_sled and press Run, in a NEW design.
+#   It writes three STL files next to itself when it finishes.
 #
-# Coordinates: Z runs up the tube (0 = outer face of the sensor bulkhead at the
-# nose). The tube centreline is X = 0, Y = 0. The plate is a slab at negative X,
-# PLATE_DROP below the centreline, and every component stands on its +X face.
+# Coordinates: Z runs up the tube (0 = outer face of the sensor disc at the
+# nose). The tube centreline is X = 0, Y = 0. The plate is a slab PLATE_DROP
+# below the centreline, at negative X, and every component stands on its +X
+# face.
 #
-# Everything marked MEASURE is a placeholder: measure the real part and change
-# the number, then rerun. The script is idempotent enough to rerun into a fresh
-# design; rerunning in the same design adds a second component.
+# Assembly is bolts and captive nuts only: every nut drops into a hex pocket
+# printed in the part and is held there while the bolt is turned. Nothing is
+# self-tapped or drilled. Fastener list: README.md.
 #
-# Printing: the sled is three separate bodies so each prints flat with no
-# supports. Right-click each body -> Save As Mesh -> STL.
-#   plate          rails facing UP, component face on the bed
-#   nose bulkhead  outer (sensor) face on the bed, mounting block pointing up
-#   top bulkhead   outer face on the bed, mounting block pointing up
-# Each bulkhead has a block standing on its inner face. The plate rests on the
-# two blocks and is held by two M3 screws at each end, driven down through the
-# plate into the block (self-tapping, or a heat-set insert in a 4.0 mm hole).
+# Printing, all three without supports:
+#   plate      flat underside on the bed, standoffs pointing up
+#   nose disc  outer (sensor) face on the bed, joint blocks pointing up
+#   top disc   outer face on the bed, joint blocks pointing up
 
 import math
 import os
@@ -35,95 +35,172 @@ import adsk.core
 import adsk.fusion
 
 # ---------------------------------------------------------------------------
-# Parameters (mm)
+# Choose the variant
 # ---------------------------------------------------------------------------
-PIPE_ID = 154.1          # 6 in Sch 40 PVC inner diameter
-PIPE_OD = 168.3
-SENSOR_ZONE = 60.0       # tube length below the nose, open to air through mesh
-TUBE_LEN = 335.0
-TUBE_SHOW = True         # draw the reference tube as a second component
+VARIANT = 'micro3'       # 'micro3' or 'solar6'
 
-CLEAR = 0.8              # radial clearance, bulkhead edge to pipe wall
-PLATE_T = 4.0            # plate thickness
-PLATE_W = 136.0          # plate width (chord)
-PLATE_DROP = 30.0        # plate mid-plane below the tube centreline
-BULK_T = 4.0             # bulkhead thickness (both ends)
-RAIL_W = 6.0             # stiffening rails under the plate
-RAIL_H = 10.0
-RAIL_Y = 44.0            # rail centreline offset from the sled centreline
+# ---------------------------------------------------------------------------
+# Parameters common to both variants (mm)
+# ---------------------------------------------------------------------------
+SENSOR_ZONE = 60.0       # tube length below the nose disc, open to air through mesh
+TUBE_EXTRA = 30.0        # tube above the top disc, inside the cleanout adapter
+TUBE_SHOW = True         # draw the reference pipe as a second component
+CLEAR = 0.8              # radial clearance, disc edge to pipe wall
+PLATE_T = 5.0            # plate thickness (no rails: the plate prints flat)
+BULK_T = 5.0             # disc thickness, deep enough for a nut pocket
+FIT = 0.2                # gap between the plate's end and a disc face
 GAP = 8.0                # spacing between parts along the tube
+BLOCK_D = 12.0           # how far each joint block reaches along the tube
+PRINT_BED = 250.0        # longest side of your printer's bed
 
-# Component footprints: W across the plate (Y), L along the tube (Z).
-# PCB (fire-detection-device rev from biobot-hardware gerbers): 70.0 x 52.0 mm
-# after the panel rails are snapped off. Three plated 3.0 mm mounting holes,
-# 2.8 mm in from the edges, at every corner except the Nano's. The four
-# 1.65 mm holes are the Nano module's own footprint, not mounts.
-# The board lies with its 52 mm side across the sled and the JST sensor
-# connectors (P5/P6, the gerber x = 70 edge) toward the nose.
-PCB_W, PCB_L = 52.0, 70.0
-PCB_HOLES = [(2.8, 49.2), (67.2, 2.8), (67.2, 49.2)]   # gerber (x, y), mm, origin bottom-left
-PCB_BOSS_OD = 7.0        # printed standoff outer diameter
-PCB_BOSS_H = 6.0         # standoff height: clears the header pins under the board
-PCB_PILOT_D = 2.1        # M2.5 self-tapping into PETG; use 3.5 for an M2.5 heat-set insert
-BAT_W, BAT_L = 60.0, 107.0
-# Victron 75/15, measured: body 100 x 113 x 31 mm, mounting holes 85 mm apart
-# across the terminal edge and 105 mm apart along the body. Mounted sideways:
-# its 113 mm length runs across the sled and the terminals face the PCB side
-# (-Y), so the solar lead from the top plug and the battery and PCB leads all
-# meet on one side. See the notes in the reply for why sideways is fine here.
+# Printed holes come out smaller than drawn. HOLE_COMP is added to every bolt
+# hole, and twice to every nut pocket, so parts go together straight off the
+# printer. If a nut still will not drop in, raise it to 0.4 and reprint.
+HOLE_COMP = 0.3
+M3_HOLE = 3.2 + HOLE_COMP
+M3_NUT_AF = 5.5 + 2 * HOLE_COMP          # across flats; a standard M3 hex nut is 5.5
+M3_NUT_DEPTH = 2.4 + HOLE_COMP           # a standard M3 hex nut is 2.4 thick
+M25_HOLE = 2.7 + HOLE_COMP
+M25_NUT_AF = 5.0 + 2 * HOLE_COMP
+M25_NUT_DEPTH = 2.0 + HOLE_COMP
+
+# PCB (fire-detection-device rev A, from the gerbers): 70.0 x 52.0 mm once the
+# panel rails are snapped off. Three plated 3.0 mm mounting holes, 2.8 mm in
+# from the edges, at every corner except the Nano's. It lies with its 52 mm
+# side across the sled and the JST sensor connectors (the gerber x = 70 edge)
+# toward the nose. PCB_H is the space reserved above the plate, standoffs
+# included.
+PCB_W, PCB_L, PCB_H = 52.0, 70.0, 40.0
+PCB_HOLES = [(2.8, 49.2), (67.2, 2.8), (67.2, 49.2)]   # gerber (x, y), origin bottom-left
+PCB_BOSS_OD, PCB_BOSS_H = 7.0, 6.0
+# Battery, 10 800 mAh pack, lying flat.
+BAT_W, BAT_L, BAT_H = 60.0, 107.0, 32.0
+BAT_PLUG_GAP = 25.0      # micro3: room for the DC plug at the battery's end
+# Victron SmartSolar 75/15, measured: 100 x 113 x 31 mm, mounting holes 105 mm
+# apart along its length and 85 mm across. Mounted sideways (solar6 only).
 VIC_W, VIC_L, VIC_H = 113.0, 100.0, 31.0
 VIC_HOLE_DY, VIC_HOLE_DZ = 105.0, 85.0
-VIC_BOSS_OD, VIC_BOSS_H, VIC_PILOT_D = 9.0, 4.0, 2.5          # M3 self-tapping; 4.0 for M3 insert
-# Sensors on the outer face of the nose disc, both shifted toward the PCB side
-# (-Y) so the Qwiic leads to P5/P6 stay short. X is across the disc from the
-# plate; SENSOR_X_OFF is measured from the plate's component face.
-SENSOR_X_OFF = 30.0
-BME_Y = -48.0                                                 # BME688 centre
-BME_PITCH, BME_HOLE_D = 20.32, 3.2                            # SparkFun 1x1 in Qwiic board, 4 holes
-BMV_Y = -14.0                                                 # BMV080 centre
-BMV_PITCH, BMV_HOLE_D = 26.0, 3.2                             # SparkFun BMV080 enclosure, 30x30, 2 holes
-BMV_HOLES_ALONG = 'y'                                         # 'y' across the disc, 'x' toward its centre
-SLOT_L, SLOT_W = 25.0, 4.0                                    # battery strap slots
-# Two straps at right angles: one across the battery at mid-length, one along
-# it from end to end. Between them the pack cannot slide, lift or tip.
-STRAP_ACROSS_AT = 0.5
-FINGER_D = 26.0          # pull hole in the top bulkhead
-# Plate-to-bulkhead joint
-BLOCK_D = 12.0           # how far each mounting block reaches along the tube
-BLOCK_H = 10.0           # block height below the plate
-BLOCK_Y0, BLOCK_Y1 = -60.0, -4.0   # block spans this across the plate (PCB side only,
-                                   # so the lengthwise battery strap can pass under the plate)
-FIT = 0.2                # gap between plate end and bulkhead face
-JOINT_SCREW_Y = (-45.0, -19.0)     # joint screws across the plate
-JOINT_CLEAR_D = 3.4      # M3 clearance through the plate
-JOINT_PILOT_D = 2.6      # M3 self-tapping pilot in the block (4.0 for a heat-set insert)
-PRINT_BED = 256.0        # longest side of your printer's bed
+VIC_BOSS_OD, VIC_BOSS_H = 9.0, 4.0
+# Sensors, bolted to the outer face of the nose disc.
+BME_SIZE, BME_PITCH = 25.4, 20.32        # SparkFun 1 x 1 in Qwiic board, 4 holes
+BMV_SIZE, BMV_PITCH = 30.0, 26.0         # SparkFun BMV080 housing, 2 holes
+BMV_HOLES_ALONG = 'y'                    # 'y' across the disc, 'x' toward its centre
+# Battery strap slots.
+SLOT_L, SLOT_W = 25.0, 4.0
+FINGER_D = 26.0          # pull hole in the top disc
+CABLE_D = 10.0           # solar lead pass-through in the top disc (solar6)
 
-# STL export. After building, each printable body is written as a separate
-# STL next to this script (or to EXPORT_DIR if set), ready for the slicer.
-EXPORT_STL = True
-EXPORT_DIR = ''          # '' = the folder this script lives in
-CABLE_D = 10.0           # solar lead pass-through in the top bulkhead
-
-# Derived layout along Z
-Z_PARTS = BULK_T + GAP + SLOT_W + 2.0        # first row (PCB + battery), after the lower strap slot
-Z_BAT_END = Z_PARTS + BAT_L
-Z_SLOT_LO = Z_PARTS - 2.0 - SLOT_W / 2.0      # lengthwise strap slots, just off each battery end
-Z_SLOT_HI = Z_BAT_END + 2.0 + SLOT_W / 2.0
-Z_VIC = Z_SLOT_HI + SLOT_W / 2.0 + 4.0
-Z_VIC_END = Z_VIC + VIC_L
-PLATE_L = Z_VIC_END + 6.0 + BULK_T            # total sled length
-BULK_R = PIPE_ID / 2.0 - CLEAR
-X_PLATE_LO = -(PLATE_DROP + PLATE_T / 2.0)    # plate faces
-X_PLATE_HI = -(PLATE_DROP - PLATE_T / 2.0)
-Y_PCB = -(PLATE_W / 2.0 - PCB_W / 2.0 - 1.5)  # PCB against the -Y edge
-# Battery: two straps wrap across it, down through a slot on each side of it,
-# under the plate, and back up. The slots sit just outside its long edges.
-Y_BAT = Y_PCB + PCB_W / 2.0 + 4.0 + SLOT_W + 2.0 + BAT_W / 2.0
-Y_SLOT_A = Y_BAT - BAT_W / 2.0 - 2.0 - SLOT_W / 2.0   # between PCB and battery
-Y_SLOT_B = Y_BAT + BAT_W / 2.0 + 2.0 + SLOT_W / 2.0   # outboard of the battery
+VARIANTS = {
+    'micro3': dict(
+        title='3-inch micro, battery only',
+        PIPE_ID=77.9, PIPE_OD=88.9,          # 3 in Sch 40 / DWV
+        PLATE_W=64.0, PLATE_DROP=16.0,
+        BLOCK_H=8.0, BLOCKS=[(-25.0, -14.0), (14.0, 25.0)], JOINT_Y=[-19.5, 19.5],
+        SOLAR=False,
+        SENSOR_X=3.0, BMV_Y=-16.0, BME_Y=15.5,
+        CABLE_SLOT=(20.0, -8.0, 27.0, 8.0),  # x0, y0, x1, y1 through the nose disc
+        FINGER=(12.0, 0.0),
+    ),
+    'solar6': dict(
+        title='6-inch with solar charge controller',
+        PIPE_ID=154.1, PIPE_OD=168.3,        # 6 in Sch 40 / DWV
+        PLATE_W=136.0, PLATE_DROP=30.0,
+        BLOCK_H=10.0, BLOCKS=[(-60.0, -4.0)], JOINT_Y=[-45.0, -19.0],
+        SOLAR=True,
+        SENSOR_X=2.5, BMV_Y=-14.0, BME_Y=-48.0,
+        CABLE_SLOT=(-23.5, -48.5, -16.5, -32.5),
+        FINGER=(40.0, 0.0),
+    ),
+}
 
 
+# ---------------------------------------------------------------------------
+# Layout: plain numbers, no Fusion calls, so it can be checked on its own
+# ---------------------------------------------------------------------------
+class Layout:
+    pass
+
+
+def layout(variant=None):
+    v = VARIANTS[variant or VARIANT]
+    L = Layout()
+    L.name = variant or VARIANT
+    L.__dict__.update(v)
+    L.BULK_R = L.PIPE_ID / 2.0 - CLEAR
+    L.X_LO = -(L.PLATE_DROP + PLATE_T / 2.0)          # plate underside
+    L.X_HI = -(L.PLATE_DROP - PLATE_T / 2.0)          # plate top face
+    L.X_BLOCK_TOP = L.X_LO - FIT
+    L.X_BLOCK_BOT = L.X_BLOCK_TOP - L.BLOCK_H
+
+    if L.SOLAR:
+        # PCB and battery side by side, the Victron above them.
+        L.Y_PCB = -(L.PLATE_W / 2.0 - PCB_W / 2.0 - 1.5)
+        L.Y_BAT = L.Y_PCB + PCB_W / 2.0 + 4.0 + SLOT_W + 2.0 + BAT_W / 2.0
+        L.Z_PCB = BULK_T + GAP + SLOT_W + 2.0
+        L.Z_BAT = L.Z_PCB
+        L.Z_BAT_END = L.Z_BAT + BAT_L
+        L.Z_SLOT_LO = L.Z_BAT - 2.0 - SLOT_W / 2.0
+        L.Z_SLOT_HI = L.Z_BAT_END + 2.0 + SLOT_W / 2.0
+        L.Z_VIC = L.Z_SLOT_HI + SLOT_W / 2.0 + 4.0
+        L.Z_VIC_END = L.Z_VIC + VIC_L
+        L.PLATE_L = L.Z_VIC_END + BLOCK_D + BULK_T    # top block clear of the Victron bolts
+        # Two straps at right angles: one across the battery, one along it.
+        L.Y_SLOT_A = L.Y_BAT - BAT_W / 2.0 - 2.0 - SLOT_W / 2.0
+        L.Y_SLOT_B = L.Y_BAT + BAT_W / 2.0 + 2.0 + SLOT_W / 2.0
+        L.Z_ACROSS = L.Z_BAT + BAT_L / 2.0
+    else:
+        # PCB at the nose, battery behind it, both on the centreline.
+        L.Y_PCB = 0.0
+        L.Y_BAT = 0.0
+        L.Z_PCB = BULK_T + 15.0                       # room for the JST plugs to bend
+        L.Z_BAT = L.Z_PCB + PCB_L + BAT_PLUG_GAP
+        L.Z_BAT_END = L.Z_BAT + BAT_L
+        L.Z_SLOT_LO = L.Z_BAT - 2.0 - SLOT_W / 2.0
+        L.Z_SLOT_HI = L.Z_BAT_END + 2.0 + SLOT_W / 2.0
+        L.PLATE_L = L.Z_SLOT_HI + SLOT_W / 2.0 + 6.0 + BULK_T
+        # One strap along the battery: the pipe wall stops it lifting or
+        # sliding sideways, the strap stops it sliding along the tube.
+
+    L.Z_PLATE0 = BULK_T + FIT
+    L.Z_PLATE1 = L.PLATE_L - BULK_T - FIT
+    L.PRINT_LEN = L.Z_PLATE1 - L.Z_PLATE0
+    L.TUBE_LEN = SENSOR_ZONE + L.PLATE_L + TUBE_EXTRA
+
+    y0 = L.Y_PCB - PCB_W / 2.0
+    L.PCB_AT = [(y0 + gy, L.Z_PCB + (PCB_L - gx)) for gx, gy in PCB_HOLES]
+    if L.SOLAR:
+        zc = L.Z_VIC + VIC_L / 2.0
+        L.VIC_AT = [(dy, zc + dz) for dy in (-VIC_HOLE_DY / 2.0, VIC_HOLE_DY / 2.0)
+                    for dz in (-VIC_HOLE_DZ / 2.0, VIC_HOLE_DZ / 2.0)]
+    else:
+        L.VIC_AT = []
+
+    # Joint bolts: two per end, through the plate and down into a block.
+    L.JOINT_Z = [BULK_T + BLOCK_D / 2.0, L.PLATE_L - BULK_T - BLOCK_D / 2.0]
+    L.JOINT_AT = [(y, z) for z in L.JOINT_Z for y in L.JOINT_Y]
+
+    # Strap slots as (y0, z0, y1, z1) rectangles in the plate.
+    L.SLOTS = []
+    for z in (L.Z_SLOT_LO, L.Z_SLOT_HI):
+        L.SLOTS.append((L.Y_BAT - SLOT_L / 2.0, z - SLOT_W / 2.0, L.Y_BAT + SLOT_L / 2.0, z + SLOT_W / 2.0))
+    if L.SOLAR:
+        for y in (L.Y_SLOT_A, L.Y_SLOT_B):
+            L.SLOTS.append((y - SLOT_W / 2.0, L.Z_ACROSS - SLOT_L / 2.0, y + SLOT_W / 2.0, L.Z_ACROSS + SLOT_L / 2.0))
+
+    # Sensor holes on the nose disc, as (x, y).
+    bx, by = L.SENSOR_X, L.BME_Y
+    L.BME_HOLES = [(bx + dx, by + dy) for dx in (-BME_PITCH / 2.0, BME_PITCH / 2.0)
+                   for dy in (-BME_PITCH / 2.0, BME_PITCH / 2.0)]
+    if BMV_HOLES_ALONG == 'y':
+        L.BMV_HOLES = [(L.SENSOR_X, L.BMV_Y + d) for d in (-BMV_PITCH / 2.0, BMV_PITCH / 2.0)]
+    else:
+        L.BMV_HOLES = [(L.SENSOR_X + d, L.BMV_Y) for d in (-BMV_PITCH / 2.0, BMV_PITCH / 2.0)]
+    return L
+
+
+# ---------------------------------------------------------------------------
+# Fusion helpers
+# ---------------------------------------------------------------------------
 def mm(v):
     """Fusion's API works in centimetres."""
     return v / 10.0
@@ -145,7 +222,7 @@ def extrude(comp, profiles, dist, operation, participants=None, symmetric=False)
     inp = feats.createInput(profiles, operation)
     d = adsk.core.ValueInput.createByReal(mm(dist))
     if symmetric:
-        inp.setSymmetricExtent(d, True)
+        inp.setSymmetricExtent(d, True)          # dist is the full length
     else:
         inp.setDistanceExtent(False, d)
     if participants:
@@ -154,7 +231,7 @@ def extrude(comp, profiles, dist, operation, participants=None, symmetric=False)
 
 
 def extrude_outward_x(comp, profiles, dist, x_face):
-    """New bodies extruded `dist` from a sketch lying on the plane x = x_face,
+    """New bodies extruded `dist` from a sketch on the plane x = x_face,
     guaranteed to grow toward +X. Fusion's sign for a sketch normal is not
     reliable, so this tries one way, checks where the body landed, and redoes
     it the other way if it went into the plate."""
@@ -192,20 +269,20 @@ def yz_offset_plane(comp, x):
     raise RuntimeError('could not place a YZ offset plane at x = %.1f mm' % x)
 
 
-def plate_body(comp):
-    """The plate body, looked up fresh: combines can invalidate old references."""
-    b = comp.bRepBodies.itemByName('plate')
-    if b is None:
-        raise RuntimeError('plate body not found')
-    return b
-
-
 def xy_offset_plane(comp, z):
     """Construction plane parallel to XY at height z (offset is along +Z)."""
     planes = comp.constructionPlanes
     inp = planes.createInput()
     inp.setByOffset(comp.xYConstructionPlane, adsk.core.ValueInput.createByReal(mm(z)))
     return planes.add(inp)
+
+
+def body(comp, name):
+    """A body looked up fresh by name: combines can invalidate old references."""
+    b = comp.bRepBodies.itemByName(name)
+    if b is None:
+        raise RuntimeError('%s body not found' % name)
+    return b
 
 
 def rect_xy(sketch, x1, y1, x2, y2):
@@ -229,6 +306,47 @@ def rect_model(sketch, a, b):
     sketch.sketchCurves.sketchLines.addTwoPointRectangle(pa, pb)
 
 
+def hex_model(sketch, centre, axis, af):
+    """Closed regular hexagon, across-flats `af`, around a bolt axis of 'x' or
+    'z'. On an 'x' axis one corner points along +Z, so a pocket in a joint
+    block prints with a pointed roof and needs no support."""
+    cx, cy, cz = centre
+    r = af / math.sqrt(3.0)
+    pts = []
+    for k in range(6):
+        a = math.radians(90.0 + 60.0 * k)
+        u, w = r * math.cos(a), r * math.sin(a)
+        pts.append((cx, cy + u, cz + w) if axis == 'x' else (cx + u, cy + w, cz))
+    sp = [sketch.modelToSketchSpace(p3(*p)) for p in pts]
+    lines = sketch.sketchCurves.sketchLines
+    first = lines.addByTwoPoints(sp[0], sp[1])
+    prev = first
+    for i in range(2, 6):
+        prev = lines.addByTwoPoints(prev.endSketchPoint, sp[i])
+    lines.addByTwoPoints(prev.endSketchPoint, first.startSketchPoint)
+
+
+def pocket_x(comp, L, face_x, at, af, depth, who, name):
+    """Hex nut pockets cut upward (+X) from a downward-facing face at face_x."""
+    centre = face_x + (depth - 1.0) / 2.0        # from 1 mm outside the face to `depth` in
+    sk = comp.sketches.add(yz_offset_plane(comp, centre))
+    sk.name = name
+    for y, z in at:
+        hex_model(sk, (centre, y, z), 'x', af)
+    extrude(comp, all_profiles(sk), depth + 1.0, adsk.fusion.FeatureOperations.CutFeatureOperation,
+            participants=who, symmetric=True)
+
+
+def holes_x(comp, L, at, d, who, name):
+    """Bolt holes along X, straight through everything listed in `who`."""
+    sk = comp.sketches.add(comp.yZConstructionPlane)
+    sk.name = name
+    for y, z in at:
+        circle_model(sk, 0, y, z, d)
+    extrude(comp, all_profiles(sk), 2.0 * (L.PLATE_DROP + PLATE_T + L.BLOCK_H + 20.0),
+            adsk.fusion.FeatureOperations.CutFeatureOperation, participants=who, symmetric=True)
+
+
 def new_component(root, name):
     occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
     occ.component.name = name
@@ -238,179 +356,144 @@ def new_component(root, name):
 # ---------------------------------------------------------------------------
 # Sled
 # ---------------------------------------------------------------------------
-def build_sled(root):
-    comp = new_component(root, 'Wildfire Alarm Sled')
+def build_sled(root, L):
+    comp = new_component(root, 'Sled %s' % L.name)
     new_body = adsk.fusion.FeatureOperations.NewBodyFeatureOperation
     cut = adsk.fusion.FeatureOperations.CutFeatureOperation
 
-    # Plate: slab PLATE_T thick in X, PLATE_W wide in Y, running between the
-    # two bulkheads (a separate print).
-    z0, z1 = BULK_T + FIT, PLATE_L - BULK_T - FIT
-    sk = comp.sketches.add(xy_offset_plane(comp, z0))
+    # ---- plate: a flat slab between the two discs ----
+    sk = comp.sketches.add(xy_offset_plane(comp, L.Z_PLATE0))
     sk.name = 'plate'
-    rect_xy(sk, X_PLATE_LO, -PLATE_W / 2.0, X_PLATE_HI, PLATE_W / 2.0)
-    for y in (-RAIL_Y, RAIL_Y):      # rails under the plate, same sketch, full length
-        rect_xy(sk, X_PLATE_LO - RAIL_H, y - RAIL_W / 2.0, X_PLATE_LO, y + RAIL_W / 2.0)
-    plate_feat = extrude(comp, all_profiles(sk), z1 - z0, new_body)
-    plate = plate_feat.bodies.item(0)
-    plate.name = 'plate'              # named before the join so the lookup by name survives it
-    extra = adsk.core.ObjectCollection.create()
-    for i in range(1, plate_feat.bodies.count):
-        extra.add(plate_feat.bodies.item(i))
-    if extra.count:
-        cinp = comp.features.combineFeatures.createInput(plate, extra)
-        cinp.operation = adsk.fusion.FeatureOperations.JoinFeatureOperation
-        comp.features.combineFeatures.add(cinp)
+    rect_xy(sk, L.X_LO, -L.PLATE_W / 2.0, L.X_HI, L.PLATE_W / 2.0)
+    plate = extrude(comp, sk.profiles.item(0), L.PRINT_LEN, new_body).bodies.item(0)
+    plate.name = 'plate'
 
-    # ---- standoff bosses on the component face: PCB (three) and Victron (four) ----
-    y0, z0 = Y_PCB - PCB_W / 2.0, Z_PARTS
-    pcb_at = [(y0 + gy, z0 + (PCB_L - gx)) for gx, gy in PCB_HOLES]
-    zc = Z_VIC + VIC_L / 2.0
-    vic_at = [(dy, zc + dz) for dy in (-VIC_HOLE_DY / 2.0, VIC_HOLE_DY / 2.0)
-              for dz in (-VIC_HOLE_DZ / 2.0, VIC_HOLE_DZ / 2.0)]
-    for name, at, od, h, pilot in (('pcb', pcb_at, PCB_BOSS_OD, PCB_BOSS_H, PCB_PILOT_D),
-                                   ('victron', vic_at, VIC_BOSS_OD, VIC_BOSS_H, VIC_PILOT_D)):
-        sk = comp.sketches.add(yz_offset_plane(comp, X_PLATE_HI))
-        sk.name = name + ' bosses'
+    # ---- standoffs on the top face: PCB (three), Victron (four) ----
+    bosses = [('pcb', L.PCB_AT, PCB_BOSS_OD, PCB_BOSS_H)]
+    if L.SOLAR:
+        bosses.append(('victron', L.VIC_AT, VIC_BOSS_OD, VIC_BOSS_H))
+    for name, at, od, h in bosses:
+        sk = comp.sketches.add(yz_offset_plane(comp, L.X_HI))
+        sk.name = name + ' standoffs'
         for y, z in at:
-            circle_model(sk, X_PLATE_HI, y, z, od)
-        join_into(comp, plate_body(comp), extrude_outward_x(comp, all_profiles(sk), h, X_PLATE_HI))
-        sk = comp.sketches.add(comp.yZConstructionPlane)
-        sk.name = name + ' pilot holes'
-        for y, z in at:
-            circle_model(sk, 0, y, z, pilot)
-        extrude(comp, all_profiles(sk), 2 * (PLATE_DROP + PLATE_T + h + 5.0), cut,
-                participants=[plate_body(comp)], symmetric=True)
+            circle_model(sk, L.X_HI, y, z, od)
+        join_into(comp, body(comp, 'plate'), extrude_outward_x(comp, all_profiles(sk), h, L.X_HI))
 
-    # Bulkheads: full discs at the nose (z = 0) and the top.
-    sk = comp.sketches.add(comp.xYConstructionPlane)
-    sk.name = 'nose bulkhead'
-    circle_xy(sk, 0, 0, 2 * BULK_R)
-    nose = extrude(comp, sk.profiles.item(0), BULK_T, new_body).bodies.item(0)
-    nose.name = 'nose bulkhead'
-    add_block(comp, nose, BULK_T, +1)
+    # ---- bolt holes through the standoffs, nut pockets in the underside ----
+    holes_x(comp, L, L.PCB_AT, M25_HOLE, [body(comp, 'plate')], 'pcb bolt holes')
+    pocket_x(comp, L, L.X_LO, L.PCB_AT, M25_NUT_AF, M25_NUT_DEPTH, [body(comp, 'plate')], 'pcb nut pockets')
+    if L.SOLAR:
+        holes_x(comp, L, L.VIC_AT, M3_HOLE, [body(comp, 'plate')], 'victron bolt holes')
+        pocket_x(comp, L, L.X_LO, L.VIC_AT, M3_NUT_AF, M3_NUT_DEPTH, [body(comp, 'plate')], 'victron nut pockets')
 
-    sk = comp.sketches.add(xy_offset_plane(comp, PLATE_L - BULK_T))
-    sk.name = 'top bulkhead'
-    circle_xy(sk, 0, 0, 2 * BULK_R)
-    top = extrude(comp, sk.profiles.item(0), BULK_T, new_body).bodies.item(0)
-    top.name = 'top bulkhead'
-    add_block(comp, top, PLATE_L - BULK_T, -1)
-
-    # ---- joint screws: clearance through the plate, pilot into the blocks ----
-    discs = [comp.bRepBodies.itemByName('nose bulkhead'), comp.bRepBodies.itemByName('top bulkhead')]
-    for d, who in ((JOINT_CLEAR_D, [plate_body(comp)]), (JOINT_PILOT_D, discs)):
-        sk = comp.sketches.add(comp.yZConstructionPlane)
-        sk.name = 'joint screws %.1f' % d
-        for z in (BULK_T + BLOCK_D / 2.0, PLATE_L - BULK_T - BLOCK_D / 2.0):
-            for y in JOINT_SCREW_Y:
-                circle_model(sk, 0, y, z, d)
-        extrude(comp, all_profiles(sk), 2 * (PLATE_DROP + PLATE_T + BLOCK_H + 5.0), cut,
-                participants=who, symmetric=True)
-
-    # ---- holes through the plate (cut along X, symmetric about the YZ plane) ----
+    # ---- strap slots ----
     sk = comp.sketches.add(comp.yZConstructionPlane)
-    sk.name = 'plate holes'
-    # Across strap: a slot either side of the battery at mid-length (slots run along Z)
-    z = Z_PARTS + STRAP_ACROSS_AT * BAT_L
-    for y in (Y_SLOT_A, Y_SLOT_B):
-        rect_model(sk, (0, y - SLOT_W / 2.0, z - SLOT_L / 2.0), (0, y + SLOT_W / 2.0, z + SLOT_L / 2.0))
-    # Lengthwise strap: a slot just off each end of the battery (slots run along Y)
-    for z in (Z_SLOT_LO, Z_SLOT_HI):
-        rect_model(sk, (0, Y_BAT - SLOT_L / 2.0, z - SLOT_W / 2.0), (0, Y_BAT + SLOT_L / 2.0, z + SLOT_W / 2.0))
-    extrude(comp, all_profiles(sk), 2 * (PLATE_DROP + PLATE_T + RAIL_H + 5.0), cut,
-            participants=[plate_body(comp)], symmetric=True)
+    sk.name = 'strap slots'
+    for y0, z0, y1, z1 in L.SLOTS:
+        rect_model(sk, (0, y0, z0), (0, y1, z1))
+    extrude(comp, all_profiles(sk), 2.0 * (L.PLATE_DROP + PLATE_T + 5.0), cut,
+            participants=[body(comp, 'plate')], symmetric=True)
 
-    # ---- notch the +Y rail where the across strap passes under the plate ----
-    if abs(RAIL_Y) > Y_SLOT_A and abs(RAIL_Y) < Y_SLOT_B:
-        for z in (Z_PARTS + STRAP_ACROSS_AT * BAT_L,):
-            sk = comp.sketches.add(xy_offset_plane(comp, z - SLOT_L / 2.0 - 1.0))
-            sk.name = 'rail notch'
-            rect_xy(sk, X_PLATE_LO - RAIL_H - 1.0, RAIL_Y - RAIL_W / 2.0 - 1.0, X_PLATE_LO - 0.01, RAIL_Y + RAIL_W / 2.0 + 1.0)
-            extrude(comp, sk.profiles.item(0), SLOT_L + 2.0, cut, participants=[plate_body(comp)])
+    # ---- discs, each with joint blocks under the plate ----
+    sk = comp.sketches.add(comp.xYConstructionPlane)
+    sk.name = 'nose disc'
+    circle_xy(sk, 0, 0, 2 * L.BULK_R)
+    nose = extrude(comp, sk.profiles.item(0), BULK_T, new_body).bodies.item(0)
+    nose.name = 'nose disc'
+    add_blocks(comp, L, 'nose disc', BULK_T, +1)
 
-    # ---- nose bulkhead: sensor standoff holes and a cable slot (cut along Z) ----
+    sk = comp.sketches.add(xy_offset_plane(comp, L.PLATE_L - BULK_T))
+    sk.name = 'top disc'
+    circle_xy(sk, 0, 0, 2 * L.BULK_R)
+    top = extrude(comp, sk.profiles.item(0), BULK_T, new_body).bodies.item(0)
+    top.name = 'top disc'
+    add_blocks(comp, L, 'top disc', L.PLATE_L - BULK_T, -1)
+
+    # ---- joint bolts: through the plate and block, nut pocket in the block's underside ----
+    discs = [body(comp, 'nose disc'), body(comp, 'top disc')]
+    holes_x(comp, L, L.JOINT_AT, M3_HOLE, [body(comp, 'plate')] + discs, 'joint bolt holes')
+    pocket_x(comp, L, L.X_BLOCK_BOT, L.JOINT_AT, M3_NUT_AF, M3_NUT_DEPTH,
+             [body(comp, 'nose disc'), body(comp, 'top disc')], 'joint nut pockets')
+
+    # ---- nose disc: sensor bolt holes and the Qwiic cable slot ----
     sk = comp.sketches.add(comp.xYConstructionPlane)
     sk.name = 'sensor holes'
-    x_sensor = X_PLATE_HI + SENSOR_X_OFF
-    for dx in (-BME_PITCH / 2.0, BME_PITCH / 2.0):            # BME688: four corner holes
-        for dy in (-BME_PITCH / 2.0, BME_PITCH / 2.0):
-            circle_xy(sk, x_sensor + dx, BME_Y + dy, BME_HOLE_D)
-    for d in (-BMV_PITCH / 2.0, BMV_PITCH / 2.0):             # BMV080: two holes, 26 mm apart
-        if BMV_HOLES_ALONG == 'y':
-            circle_xy(sk, x_sensor, BMV_Y + d, BMV_HOLE_D)
-        else:
-            circle_xy(sk, x_sensor + d, BMV_Y, BMV_HOLE_D)
-    # Qwiic cable slot, close to the plate on the PCB side
-    rect_xy(sk, X_PLATE_HI + 4.0, Y_PCB - 8.0, X_PLATE_HI + 11.0, Y_PCB + 8.0)
-    extrude(comp, all_profiles(sk), BULK_T + 1.0, cut, participants=[comp.bRepBodies.itemByName('nose bulkhead')])
+    for x, y in L.BME_HOLES + L.BMV_HOLES:
+        circle_xy(sk, x, y, M3_HOLE)
+    x0, y0, x1, y1 = L.CABLE_SLOT
+    rect_xy(sk, x0, y0, x1, y1)
+    extrude(comp, all_profiles(sk), BULK_T + 1.0, cut, participants=[body(comp, 'nose disc')])
 
-    # ---- top bulkhead: finger hole and solar-lead pass-through ----
-    sk = comp.sketches.add(xy_offset_plane(comp, PLATE_L - BULK_T))
+    # Nut pockets on the inner face, so the sensor nuts sit captive.
+    depth = M3_NUT_DEPTH
+    centre = BULK_T + (1.0 - depth) / 2.0        # from `depth` in to 1 mm outside the face
+    sk = comp.sketches.add(xy_offset_plane(comp, centre))
+    sk.name = 'sensor nut pockets'
+    for x, y in L.BME_HOLES + L.BMV_HOLES:
+        hex_model(sk, (x, y, centre), 'z', M3_NUT_AF)
+    extrude(comp, all_profiles(sk), depth + 1.0, cut, participants=[body(comp, 'nose disc')], symmetric=True)
+
+    # ---- top disc: finger hole, and the solar lead pass-through ----
+    sk = comp.sketches.add(xy_offset_plane(comp, L.PLATE_L - BULK_T))
     sk.name = 'top holes'
-    circle_xy(sk, 40.0, 0.0, FINGER_D)
-    circle_xy(sk, 15.0, Y_BAT, CABLE_D)     # solar lead comes down over the battery side
-    extrude(comp, all_profiles(sk), BULK_T + 1.0, cut, participants=[comp.bRepBodies.itemByName('top bulkhead')])
+    fx, fy = L.FINGER
+    circle_xy(sk, fx, fy, FINGER_D)
+    if L.SOLAR:
+        circle_xy(sk, 15.0, L.Y_BAT, CABLE_D)
+    extrude(comp, all_profiles(sk), BULK_T + 1.0, cut, participants=[body(comp, 'top disc')])
 
     return comp
 
 
-def add_block(comp, disc, z_face, direction):
-    """Mounting block standing on a bulkhead's inner face, under the plate.
-
-    z_face is the inner face of the disc; direction +1 grows the block up the
-    tube (nose), -1 down the tube (top). The block is joined to the disc, so it
-    prints standing up from the disc with no overhang.
-    """
+def add_blocks(comp, L, disc_name, z_face, direction):
+    """Joint blocks standing on a disc's inner face, under the plate. Their top
+    sits FIT below the plate's underside, so the plate rests on them. Joined
+    to the disc, they print standing up from it with no overhang."""
     start = z_face if direction > 0 else z_face - BLOCK_D
     sk = comp.sketches.add(xy_offset_plane(comp, start))
-    sk.name = 'joint block'
-    rect_xy(sk, X_PLATE_LO - BLOCK_H, BLOCK_Y0, X_PLATE_LO - FIT, BLOCK_Y1)
-    block = extrude(comp, sk.profiles.item(0), BLOCK_D, adsk.fusion.FeatureOperations.NewBodyFeatureOperation).bodies.item(0)
-    tools = adsk.core.ObjectCollection.create()
-    tools.add(block)
-    cinp = comp.features.combineFeatures.createInput(disc, tools)
-    cinp.operation = adsk.fusion.FeatureOperations.JoinFeatureOperation
-    comp.features.combineFeatures.add(cinp)
+    sk.name = 'joint blocks'
+    for y0, y1 in L.BLOCKS:
+        rect_xy(sk, L.X_BLOCK_BOT, y0, L.X_BLOCK_TOP, y1)
+    feat = extrude(comp, all_profiles(sk), BLOCK_D, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+    join_into(comp, body(comp, disc_name), feat)
 
 
 # ---------------------------------------------------------------------------
-# Reference tube (for fit checks only; not for printing)
+# Reference pipe (for fit checks only; not for printing)
 # ---------------------------------------------------------------------------
-def build_tube(root):
-    comp = new_component(root, 'Pipe 6 in Sch 40 (reference)')
+def build_tube(root, L):
+    comp = new_component(root, 'Pipe %s (reference)' % L.name)
     sk = comp.sketches.add(xy_offset_plane(comp, -SENSOR_ZONE))
-    sk.name = 'tube section'
-    circle_xy(sk, 0, 0, PIPE_OD)
-    circle_xy(sk, 0, 0, PIPE_ID)
-    # Two concentric circles give two profiles; pick the ring.
-    want = math.pi * (mm(PIPE_OD) ** 2 - mm(PIPE_ID) ** 2) / 4.0
+    sk.name = 'pipe section'
+    circle_xy(sk, 0, 0, L.PIPE_OD)
+    circle_xy(sk, 0, 0, L.PIPE_ID)
+    want = math.pi * (mm(L.PIPE_OD) ** 2 - mm(L.PIPE_ID) ** 2) / 4.0
     ring = min((sk.profiles.item(i) for i in range(sk.profiles.count)),
                key=lambda pr: abs(pr.areaProperties().area - want))
-    body = extrude(comp, ring, TUBE_LEN, adsk.fusion.FeatureOperations.NewBodyFeatureOperation).bodies.item(0)
-    body.name = 'tube'
-    body.opacity = 0.3
+    b = extrude(comp, ring, L.TUBE_LEN, adsk.fusion.FeatureOperations.NewBodyFeatureOperation).bodies.item(0)
+    b.name = 'pipe'
+    b.opacity = 0.3
     return comp
 
 
 # ---------------------------------------------------------------------------
-# STL export: one file per printable body, high refinement, binary STL.
-# The slicer then lays each one flat: plate with rails up, discs with the
-# block up.
+# STL export: one binary STL per printable body, next to this script.
 # ---------------------------------------------------------------------------
-def export_stls(design, sled_comp):
+EXPORT_STL = True
+EXPORT_DIR = ''          # '' = the folder this script lives in
+
+
+def export_stls(design, sled_comp, L):
     out_dir = EXPORT_DIR or os.path.dirname(os.path.abspath(__file__))
     os.makedirs(out_dir, exist_ok=True)
     exporter = design.exportManager
     written = []
-    for body_name, file_name in (('plate', 'sled_plate.stl'),
-                                 ('nose bulkhead', 'sled_nose_disc.stl'),
-                                 ('top bulkhead', 'sled_top_disc.stl')):
-        body = sled_comp.bRepBodies.itemByName(body_name)
-        if body is None:
+    for body_name, suffix in (('plate', 'plate'), ('nose disc', 'nose_disc'), ('top disc', 'top_disc')):
+        b = sled_comp.bRepBodies.itemByName(body_name)
+        if b is None:
             continue
-        path = os.path.join(out_dir, file_name)
-        opts = exporter.createSTLExportOptions(body, path)
+        path = os.path.join(out_dir, '%s_%s.stl' % (L.name, suffix))
+        opts = exporter.createSTLExportOptions(b, path)
         opts.meshRefinement = adsk.fusion.MeshRefinementSettings.MeshRefinementHigh
         opts.isBinaryFormat = True
         exporter.execute(opts)
@@ -427,27 +510,22 @@ def run(context):
         if not design:
             ui.messageBox('Open a design first (File -> New Design), then run the script.')
             return
+        L = layout()
         root = design.rootComponent
-
-        sled = build_sled(root)
+        sled = build_sled(root, L)
         if TUBE_SHOW:
-            build_tube(root)
-        exported = export_stls(design, sled) if EXPORT_STL else []
-
+            build_tube(root, L)
+        exported = export_stls(design, sled, L) if EXPORT_STL else []
         app.activeViewport.fit()
-        chord = 2.0 * math.sqrt(BULK_R ** 2 - PLATE_DROP ** 2)
+
+        bed = '' if L.PRINT_LEN <= PRINT_BED else '  (LONGER THAN YOUR %.0f mm BED)' % PRINT_BED
         ui.messageBox(
-            'Wildfire Alarm sled built.\n\n'
-            f'Sled: {PLATE_W:.0f} x {PLATE_L:.0f} x {PLATE_T:.0f} mm plate, bulkheads {2 * BULK_R:.1f} mm dia\n'
-            f'Plate sits {PLATE_DROP:.0f} mm below centre; chord there is {chord:.0f} mm\n'
-            f'Victron headroom at its edges: {math.sqrt(BULK_R ** 2 - (VIC_W / 2) ** 2) + PLATE_DROP:.0f} mm (needs {VIC_H + VIC_BOSS_H:.0f})\n\n'
-            f'Print parts: plate {PLATE_W:.0f} x {PLATE_L - 2 * BULK_T - 2 * FIT:.0f} mm, two discs {2 * BULK_R:.0f} mm'
-            + ('' if PLATE_L - 2 * BULK_T - 2 * FIT <= PRINT_BED else f'  (PLATE IS LONGER THAN YOUR {PRINT_BED:.0f} mm BED)')
-            + '\n\n'
+            'Sled built: %s\n\n' % L.title
+            + 'Plate %.0f x %.0f x %.0f mm%s\n' % (L.PLATE_W, L.PRINT_LEN, PLATE_T, bed)
+            + 'Discs %.1f mm across, %.0f mm thick\n' % (2 * L.BULK_R, BULK_T)
+            + 'Pipe: %.0f mm inside, cut it to %.0f mm\n\n' % (L.PIPE_ID, L.TUBE_LEN)
             + ('STL files written:\n  ' + '\n  '.join(exported) + '\n\n' if exported else '')
-            + 'Holes marked MEASURE in the script are placeholders. '
-            'PCB standoffs take M2.5 screws, Victron standoffs take M3. '
-            'Battery: one strap across, one lengthwise.'
+            + 'Every joint is a bolt into a captive nut. Fastener list: README.md.'
         )
     except Exception:
         if ui:
